@@ -3,8 +3,8 @@
 
   const MAX_CALLS_PER_MINUTE = 59;
   const REQUEST_INTERVAL_MS = Math.ceil(60000 / MAX_CALLS_PER_MINUTE);
-  const CACHE_VERSION = 1;
-  const CACHE_PREFIX = "agentHubSeasonsInGame:v1:";
+  const CACHE_VERSION = 2;
+  const CACHE_PREFIX = "agentHubSeasonsInGame:v2:";
 
   function normalizeWallet(value) {
     const wallet = String(value || "").trim().toLowerCase();
@@ -12,7 +12,7 @@
   }
 
   function emptyCache() {
-    return { version: CACHE_VERSION, updatedAt: null, seasons: {}, failures: [], refreshPending: [] };
+    return { version: CACHE_VERSION, updatedAt: null, initialAges: {}, failures: [], refreshPending: [] };
   }
 
   function load(wallet) {
@@ -20,13 +20,13 @@
     if (!normalized) return emptyCache();
     try {
       const parsed = JSON.parse(localStorage.getItem(CACHE_PREFIX + normalized) || "null");
-      if (!parsed || parsed.version !== CACHE_VERSION || !parsed.seasons || typeof parsed.seasons !== "object") return emptyCache();
+      if (!parsed || parsed.version !== CACHE_VERSION || !parsed.initialAges || typeof parsed.initialAges !== "object") return emptyCache();
       return {
         version: CACHE_VERSION,
         updatedAt: Number(parsed.updatedAt) || null,
-        seasons: Object.fromEntries(Object.entries(parsed.seasons).flatMap(([id, value]) => {
-          const number = Number(value);
-          return Number.isFinite(number) && number >= 1 ? [[String(id), Math.round(number)]] : [];
+        initialAges: Object.fromEntries(Object.entries(parsed.initialAges).flatMap(([id, value]) => {
+          const age = readAge(value);
+          return age === null ? [] : [[id, age]];
         })),
         failures: Array.from(new Set((Array.isArray(parsed.failures) ? parsed.failures : []).map(String).filter(Boolean))),
         refreshPending: Array.from(new Set((Array.isArray(parsed.refreshPending) ? parsed.refreshPending : []).map(String).filter(Boolean))),
@@ -43,7 +43,7 @@
       localStorage.setItem(CACHE_PREFIX + normalized, JSON.stringify({
         version: CACHE_VERSION,
         updatedAt: Date.now(),
-        seasons: cache.seasons || {},
+        initialAges: cache.initialAges || {},
         failures: Array.isArray(cache.failures) ? cache.failures : [],
         refreshPending: Array.isArray(cache.refreshPending) ? cache.refreshPending : [],
       }));
@@ -58,12 +58,14 @@
     return [];
   }
 
-  function calculate(player, payload) {
+  function readAge(value) {
+    const age = Number(value);
+    return Number.isInteger(age) && age > 0 ? age : null;
+  }
+
+  function findInitialAge(payload) {
     const initial = historyEvents(payload).find((event) => String(event?.reasonType || "").toUpperCase() === "INITIAL");
-    const currentAge = Number(player?.age ?? player?.metadata?.age);
-    const initialAge = Number(initial?.values?.age);
-    if (!Number.isFinite(currentAge) || !Number.isFinite(initialAge)) return null;
-    return Math.max(1, Math.round(currentAge - initialAge + 1));
+    return readAge(initial?.values?.age);
   }
 
   function delay(ms) {
@@ -71,7 +73,7 @@
   }
 
   function countCached(players, cache) {
-    return players.reduce((count, player) => count + (Object.prototype.hasOwnProperty.call(cache.seasons, String(player.id)) ? 1 : 0), 0);
+    return players.reduce((count, player) => count + (Object.prototype.hasOwnProperty.call(cache.initialAges, String(player.id)) ? 1 : 0), 0);
   }
 
   function countFailed(players, cache) {
@@ -83,7 +85,7 @@
     const refreshPending = new Set(cache.refreshPending);
     return players.filter((player) => {
       const id = String(player.id);
-      return refreshPending.has(id) || !Object.prototype.hasOwnProperty.call(cache.seasons, id);
+      return refreshPending.has(id) || !Object.prototype.hasOwnProperty.call(cache.initialAges, id);
     });
   }
 
@@ -150,7 +152,7 @@
       }
 
       lastStartedAt = Date.now();
-      let seasons = null;
+      let initialAge = null;
       try {
         const response = await fetch(`${apiBase}/players/${encodeURIComponent(player.id)}/experiences/history`, {
           headers: { Accept: "application/json" },
@@ -162,13 +164,13 @@
           cache.failures = Array.from(failedIds);
           completed += 1;
           save(wallet, cache);
-          report({ playerId: String(player.id), seasons });
+          report({ playerId: String(player.id), initialAge });
           break;
         }
         if (!response.ok) throw new Error(`Player history API failed with ${response.status}.`);
-        seasons = calculate(player, await response.json());
-        if (seasons === null) throw new Error("Player history did not include a usable INITIAL age.");
-        cache.seasons[String(player.id)] = seasons;
+        initialAge = findInitialAge(await response.json());
+        if (initialAge === null) throw new Error("Player history did not include a usable INITIAL age.");
+        cache.initialAges[String(player.id)] = initialAge;
         failedIds.delete(String(player.id));
       } catch (error) {
         failures += 1;
@@ -178,7 +180,7 @@
       if (refreshPending.delete(String(player.id))) cache.refreshPending = Array.from(refreshPending);
       completed += 1;
       if (completed % 5 === 0) save(wallet, cache);
-      report({ playerId: String(player.id), seasons });
+      report({ playerId: String(player.id), initialAge });
     }
 
     save(wallet, cache);
@@ -191,7 +193,6 @@
     REQUEST_INTERVAL_MS,
     load,
     save,
-    calculate,
     countCached,
     countFailed,
     countRemaining,

@@ -12,7 +12,7 @@ function source(name) {
 }
 function harness(nextSeason = false) {
   const context = vm.createContext({ isNextSeasonMode: () => nextSeason });
-  vm.runInContext(['projectedPlayerSeasons', 'playerProgression', 'matchesCareerFilters'].map(source).join('\n'), context);
+  vm.runInContext(['projectSeasonValue', 'projectedPlayerSeasons', 'playerProgression', 'matchesCareerFilters'].map(source).join('\n'), context);
   return context.matchesCareerFilters;
 }
 const player = (seasons, progression = 0) => ({ seasonsInGame: seasons, careerProgression: { overall: progression } });
@@ -60,6 +60,57 @@ test('checkboxes use displayed next-season projection', () => {
   assert.equal(match(player(2),null,null,null,null,false,true), false);
   assert.equal(match(player(2),null,null,null,null,false,false,true), true);
   assert.equal(match(player(3),null,null,null,null,false,false,true), false);
+});
+test('Add Player shows and filters Wayne Stevens at the age and career season for the selected season', () => {
+  const wayne = { id:'402188', name:'Wayne Stevens', ovr:60, age:23, positions:'CB, RB, LB' };
+  const elements = new Map();
+  const element = id => {
+    if(!elements.has(id)) elements.set(id,{value:'',classList:{contains:()=>id==='addPlayerModal'},addEventListener(){}});
+    return elements.get(id);
+  };
+  const body = element('playerListBody');
+  let rows = [];
+  Object.defineProperty(body,'innerHTML',{set(){rows=[];}});
+  body.appendChild = row => rows.push(row.innerHTML);
+  const context = vm.createContext({
+    allPlayers:[wayne], addPlayerTarget:'starters', nextSeasonMode:false, viewerMode:false, upgradeFilterOn:false,
+    playerSortKey:'age', playerSortDirection:'asc', SQUAD_PLAYER_LIMIT:25,
+    document:{getElementById:element,createElement:()=>({addEventListener(){}})},
+    activeSquad:()=>({}), squadPlayerCount:()=>0, playerCanBeSelectedForTarget:()=>true,
+    updateNextSeasonToggle(){}, renderPoolSummary(){}, renderSquadList(){}, renderPitch(){}, renderSubstitutes(){},
+    renderSquadPlayerList(){}, updateEnergyPoolScanPanel(){}, updatePlayerSortHeaders(){},
+    altUpgradeThresholdPercent:()=>95, retirementNoticeLevel:()=>'none', getRetireIcon:()=>'',
+    modalPlayerLowStartCount:()=>null, modalEnergyPositionFor:()=>'', renderProgressionBadge:()=>'',
+    escHtml:value=>value, escAttr:value=>value, formatNat:()=>'', getOvrColor:()=>'',
+  });
+  vm.runInContext([
+    'applyCareerCache', 'renderCareerSeasonBadge', 'isNextSeasonMode', 'isPlayerIgnoredNextSeason', 'toggleNextSeason',
+    'getPosOvr', 'readOptionalNumber', 'projectSeasonValue', 'projectedPlayerAge', 'projectedPlayerSeasons',
+    'playerProgression', 'playerSortValue', 'sortPlayersForModal', 'matchesCareerFilters', 'applyFilters',
+  ].map(source).join('\n'),context);
+  context.applyCareerCache('wallet',{initialAges:{[wayne.id]:22}});
+  assert.equal(context.playerSortValue(wayne,'seasons'),2);
+  wayne.age = 24;
+  context.applyFilters();
+  assert.match(rows[0],/class="pr-seasons"[^>]+>3<\/span>/);
+  assert.match(rows[0],/class="pr-age">24<\/div>/);
+  context.toggleNextSeason();
+  assert.equal(context.playerSortValue(wayne,'age'),25);
+  assert.equal(context.playerSortValue(wayne,'seasons'),4);
+  assert.match(rows[0],/class="pr-seasons"[^>]+>4<\/span>/);
+  assert.match(rows[0],/class="pr-age">25<\/div>/);
+  for (const [id, value] of [['filterAgeMax','24'],['filterSeasonsMax','2'],['filterSeasonsMax','3']]) {
+    element(id).value = value;
+    context.applyFilters();
+    assert.deepEqual(rows,[]);
+    element(id).value = '';
+  }
+  element('filterAgeMin').value = '25';
+  element('filterSeasonsMin').value = '4';
+  context.applyFilters();
+  assert.equal(rows.length,1);
+  context.toggleNextSeason();
+  assert.deepEqual(rows,[]);
 });
 test('clear all filters resets all season checkboxes', () => {
   const elements = {};

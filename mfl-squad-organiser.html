@@ -2742,7 +2742,7 @@ button.substitute-card:not(.is-filled):focus-visible {
 <input type="file" id="importInput" accept=".json" style="display:none">
 <div class="copied-toast" id="copiedToast">Copied!</div>
 
-<script src="./player-career-scan.js?v=1.2.0"></script>
+<script src="./player-career-scan.js?v=2.0.0"></script>
 <script>
 let squadStorageKey=null,squadIndexedDBActive=false,squadPersistenceQueue=Promise.resolve();
 let allPlayers=[], squads=[], activeSquadId=null, collapsedDivisions=new Set(), addPlayerTarget='starters', addPlayerSlotIdx=null;
@@ -2986,11 +2986,10 @@ function renderProgressionBadge(progression,className='sp-progression'){
 }
 
 function applyCareerCache(wallet,cache=window.AgentHubCareerScan?.load(wallet)){
-  const seasons=cache?.seasons||{};
+  const initialAges=cache?.initialAges||{};
   allPlayers.forEach(player=>{
     const id=String(player.id);
-    if(Object.prototype.hasOwnProperty.call(seasons,id))player.seasonsInGame=seasons[id];
-    else if(player.seasonsInGame===undefined)player.seasonsInGame=null;
+    if(Object.prototype.hasOwnProperty.call(initialAges,id))player.careerInitialAge=initialAges[id];
   });
 }
 
@@ -3058,7 +3057,7 @@ async function startCareerScan(mode='resume'){
       retryFailed,
       shouldStop:()=>careerScanStop,
       onProgress:progress=>{
-        if(progress.playerId&&progress.seasons!==null){const player=allPlayers.find(item=>String(item.id)===progress.playerId);if(player)player.seasonsInGame=progress.seasons;}
+        if(progress.playerId&&progress.initialAge!==null){const player=allPlayers.find(item=>String(item.id)===progress.playerId);if(player)player.careerInitialAge=progress.initialAge;}
         updateCareerScanPanel(progress);
         if(progress.completed%5===0||progress.completed===progress.total){if(activeSquadId)renderSquadPlayerList();if(document.getElementById('addPlayerModal').classList.contains('open'))applyFilters();}
       }
@@ -3202,11 +3201,10 @@ async function startEnergyPoolScan(){
   }
 }
 
-function renderCareerSeasonBadge(value,className='sp-seasons'){
-  const seasons=Number(value);
-  if(!Number.isFinite(seasons)||seasons<1)return`<span class="${className} is-empty" title="Run the optional season scan">—</span>`;
-  const projectedSeasons=seasons+(isNextSeasonMode()?1:0);
-  return`<span class="${className}" title="${projectedSeasons} season${projectedSeasons===1?'':'s'} in game${isNextSeasonMode()?', projected for next season':', including the current season'}">${projectedSeasons}</span>`;
+function renderCareerSeasonBadge(player,className='sp-seasons'){
+  const seasons=projectedPlayerSeasons(player);
+  if(seasons===null)return`<span class="${className} is-empty" title="Run the optional season scan">—</span>`;
+  return`<span class="${className}" title="${seasons} season${seasons===1?'':'s'} in game${isNextSeasonMode()?', projected for next season':', including the current season'}">${seasons}</span>`;
 }
 
 function activeSquad(){
@@ -4318,6 +4316,7 @@ function toggleNextSeason(){
   renderSubstitutes();
   renderSquadPlayerList();
   updateEnergyPoolScanPanel();
+  if(document.getElementById('addPlayerModal').classList.contains('open'))applyFilters();
 }
 
 function updateFormation(section){
@@ -4428,7 +4427,8 @@ function renderPitch(section){
       const imgH=hasImg?`<img class="pitch-slot-img" src="https://d13e14gtps4iwl.cloudfront.net/players/v2/${player.id}/card.png" loading="lazy" onerror="this.closest('.pitch-slot-card').classList.remove('has-img')">`:'';
       const penPct=(!isL&&player&&top16Avg!==null)?getTrainingPenaltyPct(player.ovr-top16Avg):null;
       const penInline=viewerMode?'':penPct?`<span class="pitch-slot-training-warning">-${penPct}%</span>`:'';
-      const ageLine=player?.age?`<span style="font-family:'JetBrains Mono',monospace;font-size:8px;color:var(--yellow);margin-left:3px">${player.age}${getRetireIcon(player.retireIn)}</span>`:'';
+      const age=projectedPlayerAge(player);
+      const ageLine=age===null?'':`<span style="font-family:'JetBrains Mono',monospace;font-size:8px;color:var(--yellow);margin-left:3px">${age}${getRetireIcon(player.retireIn)}</span>`;
       const removeButton=viewerMode?'':`<button type="button" class="pitch-slot-remove" aria-label="Remove ${escAttr(player?.name||'player')} from ${section}" onclick="event.stopPropagation();removeFromSlot('${section}',${i})">&times;</button>`;
       const coverBadge=isMultiCover?`<div class="multi-cover-badge" title="Covers ${escAttr(coverPositions.join(', '))}">${coverPositions.length} POS</div>`:'';
       const backupActions=!viewerMode&&section==='backups'&&!isL?`<div class="backup-card-actions"><button type="button" class="backup-card-action" onclick="event.stopPropagation();startBackupCover('${escAttr(String(slot.playerId))}')"${(sq.backups||[]).some(item=>!item||isSlotIgnoredNextSeason(item))?'':' disabled'}>+ Cover</button><button type="button" class="backup-card-action sub-action" onclick="event.stopPropagation();addBackupPlayerToSubstitutes('${escAttr(String(slot.playerId))}')"${sectionHasPlayer(sq,'substitutes',slot.playerId)||(sq.substitutes||[]).filter(item=>item&&!isSlotIgnoredNextSeason(item)).length>=SUBSTITUTE_LIMIT?' disabled':''}>+ Sub</button></div>`:'';
@@ -4537,9 +4537,20 @@ function meetsPositionThreshold(player,position,thresholdPercent){
   return getPosOvr(player,position)>=Math.round(Number(player.ovr||0)*thresholdPercent/100);
 }
 
+function projectSeasonValue(value){
+  return Number.isInteger(value)&&value>=1?value+(isNextSeasonMode()?1:0):null;
+}
+
+function projectedPlayerAge(player){
+  return projectSeasonValue(Number(player?.age));
+}
+
 function projectedPlayerSeasons(player){
-  const seasons=Number(player.seasonsInGame);
-  return Number.isFinite(seasons)&&seasons>=1?seasons+(isNextSeasonMode()?1:0):null;
+  const initialAge=Number(player.careerInitialAge);
+  const seasons=Number.isInteger(initialAge)&&initialAge>0
+    ?Number(player.age)-initialAge+1
+    :Number(player.seasonsInGame); // Older imported sessions can still carry a season count.
+  return projectSeasonValue(seasons);
 }
 
 function playerProgression(player){
@@ -4591,7 +4602,7 @@ function playerSortValue(player,key,positionFilter,energyCounts){
     case'shooting':return Number(stats.shooting);
     case'defense':return Number(stats.defending2);
     case'physical':return Number(stats.physical);
-    case'age':return player.age===null||player.age===undefined||player.age===''?null:Number(player.age);
+    case'age':return projectedPlayerAge(player);
     case'nationality':return formatNat(player.nationality);
     default:return Number(player.ovr);
   }
@@ -4634,7 +4645,7 @@ function matchesCareerFilters(player,seasonsMin,seasonsMax,progressionMin,progre
 }
 
 function applyFilters(){
-  const nf=document.getElementById('filterName').value.toLowerCase(),pf=document.getElementById('filterPos').value,oMin=readOptionalNumber('filterOvrMin')??0,oMax=readOptionalNumber('filterOvrMax')??99,aMin=readOptionalNumber('filterAgeMin')??0,aMax=readOptionalNumber('filterAgeMax')??99,seasonsMin=readOptionalNumber('filterSeasonsMin'),seasonsMax=readOptionalNumber('filterSeasonsMax'),progressionMin=readOptionalNumber('filterProgressionMin'),progressionMax=readOptionalNumber('filterProgressionMax');
+  const nf=document.getElementById('filterName').value.toLowerCase(),pf=document.getElementById('filterPos').value,oMin=readOptionalNumber('filterOvrMin')??0,oMax=readOptionalNumber('filterOvrMax')??99,aMin=readOptionalNumber('filterAgeMin'),aMax=readOptionalNumber('filterAgeMax'),seasonsMin=readOptionalNumber('filterSeasonsMin'),seasonsMax=readOptionalNumber('filterSeasonsMax'),progressionMin=readOptionalNumber('filterProgressionMin'),progressionMax=readOptionalNumber('filterProgressionMax');
   const firstSeason=document.getElementById('filterFirstSeason').checked,secondSeason=document.getElementById('filterSecondSeason').checked;
   const thirdSeason=document.getElementById('filterThirdSeason').checked;
   const upgradeThreshold=altUpgradeThresholdPercent();
@@ -4648,7 +4659,8 @@ function applyFilters(){
     // Position eligibility can use an alternate-position OVR, but OVR range filters always use main OVR.
     if(pf&&!meetsPositionThreshold(p,pf,POSITION_FILTER_THRESHOLD))return false;
     if(p.ovr<oMin||p.ovr>oMax)return false;
-    if(p.age<aMin||p.age>aMax)return false;
+    const age=projectedPlayerAge(p);
+    if(aMin!==null&&(age===null||age<aMin)||aMax!==null&&(age===null||age>aMax))return false;
     if(!matchesCareerFilters(p,seasonsMin,seasonsMax,progressionMin,progressionMax,firstSeason,secondSeason,thirdSeason))return false;
     if(excludedRetirementNotices.has(retirementNoticeLevel(p)))return false;
     if(upgradeFilterOn){
@@ -4690,7 +4702,7 @@ function applyFilters(){
     const extraChip=[...oopPositions].map(pos=>makeOopChip(pos,Math.round(getPosOvr(p,pos)))).join('');
     let statsH='';
     if(p.stats){const s=p.stats,vals=[s.pace,s.defending1,s.passing,s.shooting,s.defending2,s.physical];statsH='<div class="pr-stats">'+vals.map(v=>`<div class="pr-stat" style="color:${getOvrColor(v)}">${v}</div>`).join('')+'</div>';}
-    div.innerHTML=`<div class="pr-ovr" style="color:${getOvrColor(displayOvr)}">${displayOvr}</div><div class="pr-name">${escHtml(p.name)}</div><div class="pr-pos pr-pos--main">${mainPositionChip}</div><div class="pr-pos pr-pos--other">${otherPositionChips}${extraChip}</div><div class="pr-energy${hasEnergyCount?(lowStartCount?'':' is-clear'):' is-pending'}" title="${escAttr(energyTitle)}">${hasEnergyCount?lowStartCount:'—'}</div>${renderProgressionBadge(p.careerProgression,'pr-progression')}${renderCareerSeasonBadge(p.seasonsInGame,'pr-seasons')}${statsH}<div class="pr-age">${p.age||''}${getRetireIcon(p.retireIn)}</div><div class="pr-nat">${formatNat(p.nationality)}</div>`;
+    div.innerHTML=`<div class="pr-ovr" style="color:${getOvrColor(displayOvr)}">${displayOvr}</div><div class="pr-name">${escHtml(p.name)}</div><div class="pr-pos pr-pos--main">${mainPositionChip}</div><div class="pr-pos pr-pos--other">${otherPositionChips}${extraChip}</div><div class="pr-energy${hasEnergyCount?(lowStartCount?'':' is-clear'):' is-pending'}" title="${escAttr(energyTitle)}">${hasEnergyCount?lowStartCount:'—'}</div>${renderProgressionBadge(p.careerProgression,'pr-progression')}${renderCareerSeasonBadge(p,'pr-seasons')}${statsH}<div class="pr-age">${projectedPlayerAge(p)??''}${getRetireIcon(p.retireIn)}</div><div class="pr-nat">${formatNat(p.nationality)}</div>`;
     div.addEventListener('click',()=>assignPlayer(p));body.appendChild(div);
   });
   document.getElementById('filterCount').textContent=avail.length+' player'+(avail.length!==1?'s':'');
@@ -4837,7 +4849,8 @@ function renderSquadPlayerList(){
       const player=playerForSlot(slot);if(!player)return;
       const sn=player.name.split(' ').pop(),isL=slot.isLoan;
       const primaryOvr=isL?player.ovr:player.ovr; // always primary OVR for averages/penalties
-      const ageH=player.age?`<span class="sp-age">${player.age}${getRetireIcon(player.retireIn)}</span>`:'';
+      const age=projectedPlayerAge(player);
+      const ageH=age===null?'':`<span class="sp-age">${age}${getRetireIcon(player.retireIn)}</span>`;
       let penH='';
       if(!viewerMode&&!isL&&top16Avg!==null){const diff=primaryOvr-top16Avg;const pen=getTrainingPenaltyPct(diff);if(pen)penH=`<span class="sp-pen" title="Primary OVR ${primaryOvr} is ${(+diff.toFixed(1))} above top-16 avg">-${pen}%</span>`;}
       const stats=player.stats||{};
@@ -4847,7 +4860,7 @@ function renderSquadPlayerList(){
       const coverCount=key==='backups'&&!isL?backupPositionsForPlayer(sq,slot.playerId).length:0;
       const coverBadge=coverCount>1?`<span class="cover-list-badge">COVERS ${coverCount}</span>`:'';
       const subBadge=group.sections.has('substitutes')&&key!=='substitutes'?'<span class="cover-list-badge">SUB</span>':'';
-      h+=`<div class="squad-player-entry ${isL?'loan-entry':''}"${copyAction}><span class="sp-ovr" style="color:${getOvrColor(primaryOvr)}">${primaryOvr}</span><span class="sp-name">${escHtml(player.name)}${isL?' <span class="loan-badge">LOAN</span>':''}${coverBadge}${subBadge}</span>${renderProgressionBadge(player.careerProgression)}${renderCareerSeasonBadge(player.seasonsInGame)}${ageH}${viewerStats}${penH}</div>`;
+      h+=`<div class="squad-player-entry ${isL?'loan-entry':''}"${copyAction}><span class="sp-ovr" style="color:${getOvrColor(primaryOvr)}">${primaryOvr}</span><span class="sp-name">${escHtml(player.name)}${isL?' <span class="loan-badge">LOAN</span>':''}${coverBadge}${subBadge}</span>${renderProgressionBadge(player.careerProgression)}${renderCareerSeasonBadge(player)}${ageH}${viewerStats}${penH}</div>`;
     });
   });
   c.innerHTML=h;
@@ -4880,6 +4893,7 @@ function buildSquadPlayerCache(){
     ovr:Number.isFinite(Number(player.ovr))?Number(player.ovr):null,
     positions:String(player.positions||''),
     age:player.age??null,
+    careerInitialAge:player.careerInitialAge??null,
     seasonsInGame:player.seasonsInGame??null,
     retireIn:player.retireIn??null,
     nationality:player.nationality??'',

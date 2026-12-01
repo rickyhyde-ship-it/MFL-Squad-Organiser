@@ -13,8 +13,11 @@ const updateAll = 'careerScanUpdateAllButton';
 const retry = 'careerScanRetryButton';
 const pause = 'careerScanStopButton';
 
-function harness(seasons, onRequest = () => 200) {
-  const storage = new Map([['agentHubSeasonsInGame:v1:' + wallet, JSON.stringify({ version: 1, seasons })]]);
+function harness(cachedAges, onRequest = () => 200, legacySeasons = {}) {
+  const storage = new Map([
+    ['agentHubSeasonsInGame:v1:' + wallet, JSON.stringify({ version: 1, seasons: legacySeasons })],
+    ['agentHubSeasonsInGame:v2:' + wallet, JSON.stringify({ version: 2, initialAges: cachedAges })],
+  ]);
   const elements = new Map();
   const getElement = id => {
     if (!elements.has(id)) elements.set(id, { style: {}, classList: { contains: () => false }, setAttribute() {} });
@@ -49,6 +52,7 @@ function harness(seasons, onRequest = () => 200) {
   return {
     requests,
     getElement,
+    players: context.allPlayers,
     updatePanel: context.updateCareerScanPanel,
     cache: () => context.window.AgentHubCareerScan.load(wallet),
     click(id) {
@@ -60,8 +64,8 @@ function harness(seasons, onRequest = () => 200) {
   };
 }
 
-test('Resume scan fills gaps in older caches without rescanning cached players', async () => {
-  const app = harness({ 1: 1, 3: 2 });
+test('Resume scan fills gaps without rescanning cached initial ages', async () => {
+  const app = harness({ 1: 22, 3: 21 });
   assert.equal(app.getElement(resume).textContent, 'Resume scan');
   await app.click(resume);
   assert.deepEqual(app.requests, ['2']);
@@ -69,8 +73,18 @@ test('Resume scan fills gaps in older caches without rescanning cached players',
   assert.equal(app.getElement(updateAll).disabled, false);
 });
 
+test('legacy saved season counts are rescanned instead of being treated as initial ages', async () => {
+  const app = harness({}, () => 200, { 1: 1, 2: 1, 3: 1 });
+  assert.equal(app.getElement(resume).textContent, 'Scan seasons');
+  assert.equal(app.players[0].careerInitialAge, undefined);
+  await app.click(resume);
+  assert.deepEqual(app.requests, ['1', '2', '3']);
+  assert.equal(app.players[0].careerInitialAge, 20);
+  assert.equal(app.cache().initialAges[1], 20);
+});
+
 test('Update all players scans cached players and Resume scan picks up a paused refresh', async () => {
-  const app = harness({ 1: 1, 2: 1, 3: 1 }, (_id, request) => {
+  const app = harness({ 1: 22, 2: 22, 3: 22 }, (_id, request) => {
     if (request === 1) {
       assert.equal(app.getElement(resume).disabled, true);
       assert.equal(app.getElement(updateAll).disabled, true);
@@ -83,19 +97,19 @@ test('Update all players scans cached players and Resume scan picks up a paused 
   await app.click(updateAll);
   assert.deepEqual(app.requests, ['1']);
   assert.deepEqual(Array.from(app.cache().refreshPending), ['2', '3']);
-  assert.equal(app.cache().seasons[1], 3);
-  assert.equal(app.cache().seasons[2], 1);
+  assert.equal(app.cache().initialAges[1], 20);
+  assert.equal(app.cache().initialAges[2], 22);
   app.updatePanel();
   assert.equal(app.getElement(resume).disabled, false);
   await app.click(resume);
   assert.deepEqual(app.requests, ['1', '2', '3']);
-  assert.equal(app.cache().seasons[3], 3);
+  assert.equal(app.cache().initialAges[3], 20);
   assert.equal(app.cache().refreshPending.length, 0);
   assert.equal(app.getElement(resume).disabled, true);
 });
 
 test('Retry failed can clear a rate-limited player from the pending refresh', async () => {
-  const app = harness({ 1: 1, 2: 1, 3: 1 }, (_id, request) => request === 2 ? 429 : 200);
+  const app = harness({ 1: 22, 2: 22, 3: 22 }, (_id, request) => request === 2 ? 429 : 200);
   await app.click(updateAll);
   assert.deepEqual(app.requests, ['1', '2']);
   assert.deepEqual(Array.from(app.cache().refreshPending), ['2', '3']);
