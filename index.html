@@ -1050,6 +1050,8 @@ body::after {
   color: #a8f5cd;
 }
 
+.squad-header-under-count[hidden] { display: none; }
+
 .squad-header-under-count.is-limit {
   border-color: rgba(251,191,36,.48);
   background: rgba(251,191,36,.09);
@@ -2831,8 +2833,10 @@ function setEnergyTrainingIntensity(value){
   if(squad&&typeof autoSave==='function')autoSave();
   if(document.getElementById('addPlayerModal')?.classList.contains('open'))applyFilters();
 }
-const DIVISION_MIN_OVR={1:88,2:85,3:82,4:78,5:74,6:70,7:65,8:56,9:46,10:null};
-const DIVISION_NAMES={1:'Diamond',2:'Plat',3:'Gold',4:'Silver',5:'Bronze',6:'Iron',7:'Stone',8:'Ice',9:'Spark',10:'Flint'};
+const ARENA_DIVISION=0;
+const DIVISION_MIN_OVR={[ARENA_DIVISION]:null,1:88,2:85,3:82,4:78,5:74,6:70,7:65,8:56,9:46,10:null};
+const DIVISION_NAMES={[ARENA_DIVISION]:'Arena',1:'Diamond',2:'Plat',3:'Gold',4:'Silver',5:'Bronze',6:'Iron',7:'Stone',8:'Ice',9:'Spark',10:'Flint'};
+const DIVISION_ORDER=Object.keys(DIVISION_NAMES).map(Number);
 const viewerParams=new URLSearchParams(window.location.search);
 const viewerMode=viewerParams.get('viewer')==='1';
 const viewerListingId=/^\d+$/.test(viewerParams.get('listingId')||'')?viewerParams.get('listingId'):'';
@@ -3775,10 +3779,12 @@ function updateSquadSizeCounter(){
   counter.textContent=`${count} / ${SQUAD_PLAYER_LIMIT}`;
   counter.classList.toggle('is-full',count>=SQUAD_PLAYER_LIMIT);
   counter.title=count>=SQUAD_PLAYER_LIMIT?'Squad is full':'Unique players across starters, backups and substitutes';
+  const divisionLabel=division===ARENA_DIVISION?'Arena':`Division ${division}`;
   minimumCounter.textContent=minimum===null?'NO MIN OVR':`MIN OVR ${minimum}`;
-  minimumCounter.title=minimum===null?'Division 10 has no minimum OVR':`Division ${division} minimum primary OVR is ${minimum}`;
+  minimumCounter.title=minimum===null?`${divisionLabel} has no minimum OVR`:`${divisionLabel} minimum primary OVR is ${minimum}`;
   underCounter.textContent=`${under} / 5 UNDER`;
-  underCounter.title=minimum===null?'No players are below a minimum in Division 10':`${under} of 5 allowed players below the Division ${division} minimum`;
+  underCounter.hidden=division===ARENA_DIVISION;
+  underCounter.title=minimum===null?`No players are below a minimum in ${divisionLabel}`:`${under} of 5 allowed players below the ${divisionLabel} minimum`;
   underCounter.classList.toggle('is-limit',minimum!==null&&under===5);
   underCounter.classList.toggle('is-over',minimum!==null&&under>5);
 }
@@ -3841,15 +3847,20 @@ async function fetchPlayerProgressions(wallet){
 }
 
 function normalizeDivision(value, fallback=10) {
+  if (value === ARENA_DIVISION || value === String(ARENA_DIVISION)) return ARENA_DIVISION;
   const division = Number(value);
   return Number.isInteger(division) && division >= 1 && division <= 10 ? division : fallback;
+}
+
+function isArenaClub(clubId) {
+  return String(clubId ?? '').startsWith('5000');
 }
 
 function mapOwnedClub(record) {
   if (record?.title !== 'MFL_OWNER' || !record.club) return null;
   const club = record.club;
   if (club.id === undefined || club.id === null) return null;
-  const division = normalizeDivision(club.division);
+  const division = isArenaClub(club.id) ? ARENA_DIVISION : normalizeDivision(club.division) || 10;
   return {
     clubId: String(club.id),
     name: String(club.name || `Club ${club.id}`),
@@ -3869,9 +3880,27 @@ async function fetchOwnedClubs(wallet) {
   const response = await fetch(`${API_BASE}/clubs?${params.toString()}`, { cache: 'no-store' });
   if (!response.ok) throw new Error('Club API error ' + response.status);
   const payload = await response.json();
-  const records = Array.isArray(payload) ? payload : (payload?.clubs || payload?.items || payload?.data || []);
+  const records = Array.isArray(payload) ? payload : (payload?.clubs ?? payload?.items ?? payload?.data ?? payload?.value);
   if (!Array.isArray(records)) throw new Error('Club API returned an invalid response.');
   return records.map(mapOwnedClub).filter(Boolean);
+}
+
+async function fetchLatestClubNames(clubs) {
+  const names = new Map();
+  const batchSize = 4;
+  for (let start = 0; start < clubs.length; start += batchSize) {
+    await Promise.all(clubs.slice(start, start + batchSize).map(async ({ clubId }) => {
+      try {
+        const response = await fetch(`${API_BASE}/clubs/${encodeURIComponent(clubId)}`, { cache: 'no-store' });
+        if (!response.ok) return;
+        const club = await response.json();
+        if (typeof club?.name === 'string' && club.name.trim()) names.set(clubId, club.name);
+      } catch {
+        // Keep the saved name if the club details are temporarily unavailable.
+      }
+    }));
+  }
+  return names;
 }
 
 function createSquadForClub(club) {
@@ -3898,6 +3927,12 @@ function createSquadForClub(club) {
 }
 
 function sortSquads() {
+  squads.forEach(squad => {
+    if (isArenaClub(squad.clubId)) {
+      squad.division = ARENA_DIVISION;
+      squad.divisionManual = false;
+    }
+  });
   const originalOrder = new Map(squads.map((squad, index) => [squad, index]));
   squads.sort((a, b) => {
     const divisionDiff = normalizeDivision(a?.division, 11) - normalizeDivision(b?.division, 11);
@@ -3916,22 +3951,28 @@ function sortSquads() {
   });
 }
 
-function mergeOwnedClubs(ownedClubs, removeMissing=false) {
+function mergeOwnedClubs(ownedClubs, removeMissing=false, latestNames=null) {
   const ownedIds = new Set(ownedClubs.map(club => club.clubId));
   const claimedSquads = new Set();
+  let renamed = 0;
   ownedClubs.forEach(club => {
+    const syncedName = latestNames ? latestNames.get(club.clubId) : club.name;
     let squad = squads.find(item => String(item.clubId || '') === club.clubId);
     if (!squad) {
-      squad = squads.find(item => !item.clubId && !claimedSquads.has(item) && String(item.name || '').trim().toLocaleLowerCase() === club.name.trim().toLocaleLowerCase());
+      const knownNames = [syncedName, club.name].filter(Boolean).map(name => name.trim().toLocaleLowerCase());
+      squad = squads.find(item => !item.clubId && !claimedSquads.has(item) && knownNames.includes(String(item.name || '').trim().toLocaleLowerCase()));
     }
     if (!squad) {
-      squads.push(createSquadForClub(club));
+      squads.push(createSquadForClub({ ...club, name: syncedName || club.name }));
       return;
     }
     claimedSquads.add(squad);
     squad.clubId = club.clubId;
     squad.isOwnedClub = true;
-    squad.name = club.name;
+    if (syncedName && squad.name !== syncedName) {
+      squad.name = syncedName;
+      renamed++;
+    }
     squad.apiDivision = club.apiDivision;
     if (squad.divisionManual !== true) {
       squad.division = club.division;
@@ -3943,6 +3984,7 @@ function mergeOwnedClubs(ownedClubs, removeMissing=false) {
   }
   if (activeSquadId && !squads.some(squad => squad.id === activeSquadId)) activeSquadId = null;
   sortSquads();
+  return renamed;
 }
 
 async function loadPlayers() {
@@ -4153,22 +4195,23 @@ function setClubSyncStatus(message,isError=false){const el=document.getElementBy
 function showNoSquadMessage(message='Select or create a squad to get started'){activeSquadId=null;document.getElementById('squadContent').style.display='none';const empty=document.getElementById('noSquadMsg');empty.textContent=message;empty.style.display='flex';}
 function addSquad(){const id='sq_'+Date.now();squads.push({id,name:'Squad '+(squads.length+1),division:10,divisionManual:true,completionStage:0,completed:false,startersFormation:'',backupsFormation:'',starters:[],backups:[],substitutes:[],loans:[],energyDrains:{},energyRests:{},energyTrainingIntensities:{}});sortSquads();renderSquadList();selectSquad(id);autoSave();}
 function deleteSquad(id){if(!confirm('Delete this club and its saved squad?'))return;squads=squads.filter(s=>s.id!==id);if(activeSquadId===id)showNoSquadMessage();renderSquadList();renderPoolSummary();autoSave();}
-function divisionOptions(selected){let options='';for(let division=1;division<=10;division++)options+=`<option value="${division}"${division===selected?' selected':''}>${DIVISION_NAMES[division]}</option>`;return options;}
-function changeSquadDivision(id,value){const squad=squads.find(item=>item.id===id);if(!squad)return;squad.division=normalizeDivision(value);squad.divisionManual=true;delete squad.sortOrder;sortSquads();renderSquadList();if(id===activeSquadId)updateSquadSizeCounter();autoSave();}
+function divisionOptions(selected){return DIVISION_ORDER.map(division=>`<option value="${division}"${division===selected?' selected':''}${division===ARENA_DIVISION&&division!==selected?' disabled':''}>${DIVISION_NAMES[division]}</option>`).join('');}
+function changeSquadDivision(id,value){const squad=squads.find(item=>item.id===id),division=normalizeDivision(value);if(!squad||isArenaClub(squad.clubId)||division===ARENA_DIVISION)return;squad.division=division;squad.divisionManual=true;delete squad.sortOrder;sortSquads();renderSquadList();if(id===activeSquadId)updateSquadSizeCounter();autoSave();}
 function moveSquadWithinDivision(id,direction){sortSquads();const squad=squads.find(item=>item.id===id);if(!squad)return;const division=normalizeDivision(squad.division),group=squads.filter(item=>normalizeDivision(item.division)===division),index=group.indexOf(squad),target=index+direction;if(index<0||target<0||target>=group.length)return;[group[index],group[target]]=[group[target],group[index]];group.forEach((item,order)=>{item.sortOrder=order;});sortSquads();renderSquadList();autoSave();}
 function reorderSquadWithinDivision(draggedId,targetId,placeAfter){sortSquads();const dragged=squads.find(item=>item.id===draggedId),target=squads.find(item=>item.id===targetId);if(!dragged||!target||dragged===target||normalizeDivision(dragged.division)!==normalizeDivision(target.division))return;const division=normalizeDivision(dragged.division),group=squads.filter(item=>normalizeDivision(item.division)===division),from=group.indexOf(dragged);group.splice(from,1);const to=group.indexOf(target)+(placeAfter?1:0);group.splice(to,0,dragged);group.forEach((item,order)=>{item.sortOrder=order;});sortSquads();renderSquadList();autoSave();}
 function squadCompletionStage(squad){const stage=Number(squad?.completionStage);if(stage===1||stage===2)return stage;return squad?.completed===true?2:0;}
 function advanceSquadCompletionStage(squad){const next=(squadCompletionStage(squad)+1)%3;squad.completionStage=next;squad.completed=next===2;return next;}
-function divisionClubCounts(items=squads){const counts={};for(let division=1;division<=10;division++)counts[division]=0;items.forEach(item=>{counts[normalizeDivision(item?.division)]++;});return counts;}
-function divisionCountEntries(items=squads){const counts=divisionClubCounts(items);return Object.keys(counts).map(Number).filter(division=>counts[division]>0).map(division=>({division,count:counts[division]}));}
-function normalizeCollapsedDivisions(value){return new Set((Array.isArray(value)?value:[]).map(Number).filter(division=>Number.isInteger(division)&&division>=1&&division<=10));}
+function divisionClubCounts(items=squads){const counts=Object.fromEntries(DIVISION_ORDER.map(division=>[division,0]));items.forEach(item=>{counts[normalizeDivision(item?.division)]++;});return counts;}
+function divisionCountEntries(items=squads){const counts=divisionClubCounts(items);return DIVISION_ORDER.filter(division=>counts[division]>0).map(division=>({division,count:counts[division]}));}
+function normalizeCollapsedDivisions(value){return new Set((Array.isArray(value)?value:[]).map(division=>normalizeDivision(division,null)).filter(division=>division!==null));}
 function renderHeaderDivisionCounts(entries=divisionCountEntries()){const container=document.getElementById('headerDivisionCounts');if(!container)return;container.innerHTML=entries.map(({division,count})=>`<span class="header-division-count" title="${count} club${count===1?'':'s'} in ${DIVISION_NAMES[division]}"><span>${DIVISION_NAMES[division]}</span><strong>${count}</strong></span>`).join('');}
 function toggleDivisionGroup(division){const normalized=normalizeDivision(division);if(collapsedDivisions.has(normalized))collapsedDivisions.delete(normalized);else collapsedDivisions.add(normalized);renderSquadList();autoSave();}
 function toggleSquadComplete(id){const squad=squads.find(item=>item.id===id);if(!squad)return;advanceSquadCompletionStage(squad);renderSquadList();autoSave();}
 function renderSquadList(){
+  sortSquads();
   const c=document.getElementById('squadList'),divisionEntries=divisionCountEntries();
   renderHeaderDivisionCounts(divisionEntries);
-  c.innerHTML='';if(viewerMode)return;sortSquads();
+  c.innerHTML='';if(viewerMode)return;
   let draggedSquadId=null;
   let lastDivision=null;
   let divisionGroup=null;
@@ -4200,7 +4243,7 @@ function renderSquadList(){
     const statusTitle=inProgress?'In progress — click to mark complete':completed?'Complete — click to clear':'Click to mark in progress';
     const pressed=inProgress?'mixed':String(completed);
     d.innerHTML=`<div class="squad-list-main"><span class="squad-list-name" title="${escHtml(sq.name)} — drag to reorder within ${DIVISION_NAMES[division]}">${escHtml(sq.name)}</span><div class="squad-list-meta"><select class="division-select" aria-label="Division for ${escHtml(sq.name)}">${divisionOptions(division)}</select><span class="squad-count" title="${n} unique assigned player${n===1?'':'s'}">${n}</span><span class="squad-order-controls"><button type="button" class="squad-order-btn squad-order-up" aria-label="Move ${escHtml(sq.name)} up within ${DIVISION_NAMES[division]}" title="Move up within ${DIVISION_NAMES[division]}"${canMoveUp?'':' disabled'}>&uarr;</button><button type="button" class="squad-order-btn squad-order-down" aria-label="Move ${escHtml(sq.name)} down within ${DIVISION_NAMES[division]}" title="Move down within ${DIVISION_NAMES[division]}"${canMoveDown?'':' disabled'}>&darr;</button></span></div></div><div class="squad-list-actions"><button type="button" class="squad-complete-btn" data-stage="${stageName}" aria-label="${statusAction}: ${escHtml(sq.name)}" aria-pressed="${pressed}" title="${statusTitle}">&#10003;</button><button type="button" class="squad-delete-btn" aria-label="Delete ${escHtml(sq.name)}">&times;</button></div>`;
-    const divisionSelect=d.querySelector('.division-select');divisionSelect.addEventListener('click',e=>e.stopPropagation());divisionSelect.addEventListener('change',e=>{e.stopPropagation();changeSquadDivision(sq.id,e.target.value);});
+    const divisionSelect=d.querySelector('.division-select');divisionSelect.disabled=isArenaClub(sq.clubId);divisionSelect.addEventListener('click',e=>e.stopPropagation());divisionSelect.addEventListener('change',e=>{e.stopPropagation();changeSquadDivision(sq.id,e.target.value);});
     d.querySelector('.squad-order-up').addEventListener('click',e=>{e.stopPropagation();moveSquadWithinDivision(sq.id,-1);});
     d.querySelector('.squad-order-down').addEventListener('click',e=>{e.stopPropagation();moveSquadWithinDivision(sq.id,1);});
     d.querySelector('.squad-complete-btn').addEventListener('click',e=>{e.stopPropagation();toggleSquadComplete(sq.id);});
@@ -4215,7 +4258,43 @@ function renderSquadList(){
 }
 function clearSquad(){const sq=activeSquad();if(!sq||!confirm(`Clear every player from ${sq.name}?`))return;sq.starters=[];sq.backups=[];sq.substitutes=[];sq.loans=[];sq.energyDrains={};sq.energyRests={};sq.energyTrainingIntensities={};sq.energyLowTrainingDays={};pendingCoverPlayerId=null;renderBackupCoverStatus();renderPitch('starters');renderPitch('backups');renderSubstitutes();renderSquadPlayerList();renderSquadList();renderPoolSummary();autoSave();}
 function deleteAllClubs(){if(!squads.length)return;if(!confirm(`Delete all ${squads.length} clubs and their saved squads?`))return;squads=[];clubsInitialized=true;showNoSquadMessage('No clubs saved. Use Update Clubs to restore your owned clubs.');renderSquadList();renderPoolSummary();setClubSyncStatus('All clubs deleted.');autoSave();}
-async function updateClubs(){const wallet=localStorage.getItem('mfl_last_wallet');if(!wallet){setClubSyncStatus('Load a wallet before updating clubs.',true);return;}const button=document.getElementById('updateClubsBtn');button.disabled=true;button.textContent='Updating…';setClubSyncStatus('Checking owned clubs…');try{const ownedClubs=await fetchOwnedClubs(wallet);const ownedIds=new Set(ownedClubs.map(club=>club.clubId));const removed=squads.filter(squad=>squad.isOwnedClub&&squad.clubId&&!ownedIds.has(String(squad.clubId)));if(removed.length&&!confirm(`Update Clubs will remove ${removed.length} club${removed.length===1?'':'s'} no longer owned by this wallet. Continue?`)){setClubSyncStatus('Club update cancelled.');return;}mergeOwnedClubs(ownedClubs,true);clubsInitialized=true;renderSquadList();if(activeSquadId)selectSquad(activeSquadId);else showNoSquadMessage(squads.length?'Select a club to build its squad.':'No MFL_OWNER clubs found for this wallet.');renderPoolSummary();autoSave();setClubSyncStatus(`${ownedClubs.length} owned club${ownedClubs.length===1?'':'s'} updated.`);}catch(error){setClubSyncStatus(error.message||'Clubs could not be updated.',true);}finally{button.disabled=false;button.textContent='Update Clubs';}}
+async function updateClubs(){
+  const wallet=localStorage.getItem('mfl_last_wallet');
+  if(!wallet){
+    setClubSyncStatus('Load a wallet before updating clubs.',true);
+    return;
+  }
+  const button=document.getElementById('updateClubsBtn');
+  button.disabled=true;
+  button.textContent='Updating…';
+  setClubSyncStatus('Checking owned clubs…');
+  try{
+    const ownedClubs=await fetchOwnedClubs(wallet);
+    const ownedIds=new Set(ownedClubs.map(club=>club.clubId));
+    const removed=squads.filter(squad=>squad.isOwnedClub&&squad.clubId&&!ownedIds.has(String(squad.clubId)));
+    if(removed.length&&!confirm(`Update Clubs will remove ${removed.length} club${removed.length===1?'':'s'} no longer owned by this wallet. Continue?`)){
+      setClubSyncStatus('Club update cancelled.');
+      return;
+    }
+    setClubSyncStatus('Checking current club names…');
+    const latestNames=await fetchLatestClubNames(ownedClubs);
+    const renamed=mergeOwnedClubs(ownedClubs,true,latestNames);
+    clubsInitialized=true;
+    renderSquadList();
+    if(activeSquadId)selectSquad(activeSquadId);
+    else showNoSquadMessage(squads.length?'Select a club to build its squad.':'No MFL_OWNER clubs found for this wallet.');
+    renderPoolSummary();
+    autoSave();
+    const unchecked=ownedIds.size-latestNames.size;
+    const status=`${ownedClubs.length} owned club${ownedClubs.length===1?'':'s'} synced. ${renamed} renamed.`;
+    setClubSyncStatus(unchecked?`${status} Could not check ${unchecked} club name${unchecked===1?'':'s'}.`:status,unchecked>0);
+  }catch(error){
+    setClubSyncStatus(error.message||'Clubs could not be updated.',true);
+  }finally{
+    button.disabled=false;
+    button.textContent='Update Clubs';
+  }
+}
 function selectSquad(id){activeSquadId=id;pendingCoverPlayerId=null;document.getElementById('noSquadMsg').style.display='none';document.getElementById('squadContent').style.display='block';const sq=squads.find(s=>s.id===id);if(!sq)return;sq.substitutes=Array.isArray(sq.substitutes)?sq.substitutes.slice(0,SUBSTITUTE_LIMIT):[];document.getElementById('squadNameInput').value=sq.name;document.getElementById('startersFormation').value=sq.startersFormation||'';document.getElementById('backupsFormation').value=sq.backupsFormation||'';updateNextSeasonToggle();renderPoolSummary();renderSquadList();renderBackupCoverStatus();renderPitch('starters');renderPitch('backups');renderSubstitutes();renderSquadPlayerList();}
 document.getElementById('squadNameInput').addEventListener('input',e=>{if(viewerMode)return;const sq=squads.find(s=>s.id===activeSquadId);if(sq){sq.name=e.target.value;renderSquadList();autoSave();}});
 
