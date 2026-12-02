@@ -15,12 +15,10 @@
     return { version: CACHE_VERSION, updatedAt: null, initialAges: {}, failures: [], refreshPending: [] };
   }
 
-  function load(wallet) {
-    const normalized = normalizeWallet(wallet);
-    if (!normalized) return emptyCache();
+  function parseCache(serialized) {
     try {
-      const parsed = JSON.parse(localStorage.getItem(CACHE_PREFIX + normalized) || "null");
-      if (!parsed || parsed.version !== CACHE_VERSION || !parsed.initialAges || typeof parsed.initialAges !== "object") return emptyCache();
+      const parsed = JSON.parse(serialized || "null");
+      if (!parsed || parsed.version !== CACHE_VERSION || !parsed.initialAges || typeof parsed.initialAges !== "object") return null;
       return {
         version: CACHE_VERSION,
         updatedAt: Number(parsed.updatedAt) || null,
@@ -32,22 +30,40 @@
         refreshPending: Array.from(new Set((Array.isArray(parsed.refreshPending) ? parsed.refreshPending : []).map(String).filter(Boolean))),
       };
     } catch (error) {
-      return emptyCache();
+      return null;
     }
   }
 
-  function save(wallet, cache) {
+  async function load(wallet, database) {
     const normalized = normalizeWallet(wallet);
-    if (!normalized) return;
+    if (!normalized) return emptyCache();
+    const key = CACHE_PREFIX + normalized;
+    let local = null;
+    let stored = null;
+    try { local = parseCache(localStorage.getItem(key)); } catch (error) {}
+    try { stored = parseCache(await database?.read(key)); } catch (error) {}
+    if (local && (!stored || local.updatedAt > stored.updatedAt)) return local;
+    return stored || emptyCache();
+  }
+
+  async function save(wallet, cache, database) {
+    const key = CACHE_PREFIX + wallet;
+    const updatedAt = Math.max(Date.now(), (cache.updatedAt || 0) + 1);
+    const serialized = JSON.stringify({ ...cache, updatedAt });
+    if (database) {
+      try {
+        await database.write(key, serialized);
+        cache.updatedAt = updatedAt;
+        return true;
+      } catch (error) {}
+    }
     try {
-      localStorage.setItem(CACHE_PREFIX + normalized, JSON.stringify({
-        version: CACHE_VERSION,
-        updatedAt: Date.now(),
-        initialAges: cache.initialAges || {},
-        failures: Array.isArray(cache.failures) ? cache.failures : [],
-        refreshPending: Array.isArray(cache.refreshPending) ? cache.refreshPending : [],
-      }));
-    } catch (error) {}
+      localStorage.setItem(key, serialized);
+      cache.updatedAt = updatedAt;
+      return true;
+    } catch (error) {
+      return false;
+    }
   }
 
   function historyEvents(payload) {
@@ -99,17 +115,39 @@
     const apiBase = String(options.apiBase || "").replace(/\/$/, "");
     if (!apiBase) throw new Error("The player API address is unavailable.");
 
+    const locks = global.navigator?.locks;
+    if (!locks) return scanWallet(options, wallet, apiBase);
+    let entered = false;
+    try {
+      return await locks.request(CACHE_PREFIX + wallet, { ifAvailable: true }, (lock) => {
+        entered = true;
+        if (!lock) throw new Error("A season scan is already running for this wallet in another tab.");
+        return scanWallet(options, wallet, apiBase);
+      });
+    } catch (error) {
+      if (entered || error.name !== "SecurityError") throw error;
+      return scanWallet(options, wallet, apiBase);
+    }
+  }
+
+  async function scanWallet(options, wallet, apiBase) {
     const uniquePlayers = Array.from(new Map((options.players || []).filter((player) => player?.id).map((player) => [String(player.id), player])).values());
-    const cache = load(wallet);
+    const stored = await load(wallet, options.database);
+    const cache = options.cache || stored;
+    if (stored.updatedAt > cache.updatedAt) {
+      const initialAges = { ...cache.initialAges, ...stored.initialAges };
+      Object.assign(cache, stored, { initialAges });
+    }
     const failedIds = new Set(cache.failures || []);
     const queue = options.retryFailed
       ? uniquePlayers.filter((player) => failedIds.has(String(player.id)))
       : options.force
         ? uniquePlayers
         : remainingPlayers(uniquePlayers, cache);
+    let saved = true;
     if (options.force && !options.retryFailed) {
       cache.refreshPending = queue.map((player) => String(player.id));
-      save(wallet, cache);
+      saved = await save(wallet, cache, options.database);
     }
     const refreshPending = new Set(cache.refreshPending);
     const total = queue.length;
@@ -120,7 +158,7 @@
     let rateLimited = false;
     let cancelled = false;
 
-    const report = (extra = {}) => {
+    const report = () => {
       const elapsed = Date.now() - startedAt;
       const cadence = completed ? Math.max(REQUEST_INTERVAL_MS, elapsed / completed) : REQUEST_INTERVAL_MS;
       options.onProgress?.({
@@ -133,8 +171,8 @@
         etaMs: Math.ceil((total - completed) * cadence),
         rateLimited,
         cancelled,
+        saved,
         cache,
-        ...extra,
       });
     };
 
@@ -157,16 +195,7 @@
         const response = await fetch(`${apiBase}/players/${encodeURIComponent(player.id)}/experiences/history`, {
           headers: { Accept: "application/json" },
         });
-        if (response.status === 429) {
-          rateLimited = true;
-          failures += 1;
-          failedIds.add(String(player.id));
-          cache.failures = Array.from(failedIds);
-          completed += 1;
-          save(wallet, cache);
-          report({ playerId: String(player.id), initialAge });
-          break;
-        }
+        rateLimited = response.status === 429;
         if (!response.ok) throw new Error(`Player history API failed with ${response.status}.`);
         initialAge = findInitialAge(await response.json());
         if (initialAge === null) throw new Error("Player history did not include a usable INITIAL age.");
@@ -177,22 +206,20 @@
         failedIds.add(String(player.id));
       }
       cache.failures = Array.from(failedIds);
-      if (refreshPending.delete(String(player.id))) cache.refreshPending = Array.from(refreshPending);
+      if (!rateLimited && refreshPending.delete(String(player.id))) cache.refreshPending = Array.from(refreshPending);
       completed += 1;
-      if (completed % 5 === 0) save(wallet, cache);
-      report({ playerId: String(player.id), initialAge });
+      saved = await save(wallet, cache, options.database);
+      report();
+      if (rateLimited) break;
     }
 
-    save(wallet, cache);
-    report();
-    return { cache, completed, total, failures, rateLimited, cancelled };
+    return { cache, completed, total, failures, rateLimited, cancelled, saved };
   }
 
   global.AgentHubCareerScan = Object.freeze({
     MAX_CALLS_PER_MINUTE,
     REQUEST_INTERVAL_MS,
     load,
-    save,
     countCached,
     countFailed,
     countRemaining,

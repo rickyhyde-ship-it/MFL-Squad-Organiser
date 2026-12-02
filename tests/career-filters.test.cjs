@@ -88,7 +88,7 @@ test('Add Player shows and filters Wayne Stevens at the age and career season fo
     'getPosOvr', 'readOptionalNumber', 'projectSeasonValue', 'projectedPlayerAge', 'projectedPlayerSeasons',
     'playerProgression', 'playerSortValue', 'sortPlayersForModal', 'matchesCareerFilters', 'applyFilters',
   ].map(source).join('\n'),context);
-  context.applyCareerCache('wallet',{initialAges:{[wayne.id]:22}});
+  context.applyCareerCache({initialAges:{[wayne.id]:22}});
   assert.equal(context.playerSortValue(wayne,'seasons'),2);
   wayne.age = 24;
   context.applyFilters();

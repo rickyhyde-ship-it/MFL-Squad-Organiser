@@ -2509,8 +2509,8 @@ button.substitute-card:not(.is-filled):focus-visible {
     <div class="pool-scan-controls" aria-label="Player scans">
       <section class="career-scan" id="careerScanPanel" aria-label="Seasons in game scan" hidden>
         <div class="career-scan__actions">
-          <button class="btn btn-accent" type="button" id="careerScanButton" onclick="startCareerScan()">Scan seasons</button>
-          <button class="btn" type="button" id="careerScanUpdateAllButton" onclick="startCareerScan('all')">Update all players</button>
+          <button class="btn btn-accent" type="button" id="careerScanButton" onclick="startCareerScan()" title="Scan players without saved history or continue a paused scan">Scan seasons</button>
+          <button class="btn" type="button" id="careerScanUpdateAllButton" onclick="startCareerScan('all')" title="Fetch every player's career history again, including players already scanned">Update all players</button>
           <button class="btn" type="button" id="careerScanRetryButton" onclick="retryFailedCareerScan()" hidden>Retry failed</button>
           <button class="btn" type="button" id="careerScanStopButton" onclick="pauseCareerScan()" hidden>Pause</button>
         </div>
@@ -2742,7 +2742,7 @@ button.substitute-card:not(.is-filled):focus-visible {
 <input type="file" id="importInput" accept=".json" style="display:none">
 <div class="copied-toast" id="copiedToast">Copied!</div>
 
-<script src="./player-career-scan.js?v=2.0.0"></script>
+<script src="./player-career-scan.js?v=2.1.0"></script>
 <script>
 let squadStorageKey=null,squadIndexedDBActive=false,squadPersistenceQueue=Promise.resolve();
 let allPlayers=[], squads=[], activeSquadId=null, collapsedDivisions=new Set(), addPlayerTarget='starters', addPlayerSlotIdx=null;
@@ -2750,7 +2750,8 @@ let dragSection=null, dragIdx=null, upgradeFilterOn=false, loanLookupPlayer=null
 let playerSortKey='ovr',playerSortDirection='desc';
 let pendingCoverPlayerId=null;
 let clubsInitialized=false;
-let careerScanWallet='',careerScanning=false,careerScanStop=false;
+let careerScanWallet='',careerScanCache=null,careerScanning=false,careerScanStop=false;
+const careerScanStorage={read:loadOrganiserSave,write:saveOrganiserSave};
 let energyPoolScanning=false,energyPoolScanStop=false,energyPoolScanForce=false;
 let energyProjectionCounts={full:{},limited:{},noCup:{}};
 const API_BASE='https://api.playmfl.com';
@@ -2985,12 +2986,30 @@ function renderProgressionBadge(progression,className='sp-progression'){
   return`<span class="${className}${overall>0?'':' is-flat'}" title="${escHtml(progressionTitle(progression))}">${overall>0?`+${overall} OVR`:'0 OVR'}</span>`;
 }
 
-function applyCareerCache(wallet,cache=window.AgentHubCareerScan?.load(wallet)){
-  const initialAges=cache?.initialAges||{};
+function applyCareerCache(cache){
+  const initialAges=cache.initialAges;
   allPlayers.forEach(player=>{
     const id=String(player.id);
     if(Object.prototype.hasOwnProperty.call(initialAges,id))player.careerInitialAge=initialAges[id];
   });
+}
+
+async function restoreCareerScan(){
+  const scanner=window.AgentHubCareerScan,wallet=careerScanWallet,players=allPlayers;
+  careerScanCache=null;
+  updateCareerScanPanel();
+  if(!scanner||!wallet||!players.length)return;
+  const cache=await scanner.load(wallet,careerScanStorage);
+  if(wallet!==careerScanWallet||players!==allPlayers)return;
+  careerScanCache=cache;
+  applyCareerCache(cache);
+  updateCareerScanPanel();
+  renderCareerScanResults();
+}
+
+function renderCareerScanResults(){
+  if(activeSquadId)renderSquadPlayerList();
+  if(document.getElementById('addPlayerModal').classList.contains('open'))applyFilters();
 }
 
 function formatCareerDuration(milliseconds){
@@ -3005,9 +3024,15 @@ function updateCareerScanPanel(progress=null){
   panel.hidden=viewerMode||!careerScanWallet||!allPlayers.length;
   if(panel.hidden)return;
   const button=document.getElementById('careerScanButton'),updateAllButton=document.getElementById('careerScanUpdateAllButton'),retryButton=document.getElementById('careerScanRetryButton'),status=document.getElementById('careerScanStatus'),eta=document.getElementById('careerScanEta');
-  updateAllButton.disabled=!scanner||careerScanning;
-  if(!scanner){button.disabled=true;retryButton.hidden=true;status.textContent='Season scanner unavailable';eta.textContent='ETA —';return;}
-  const cache=progress?.cache||scanner.load(careerScanWallet);
+  const cache=progress?.cache||careerScanCache;
+  updateAllButton.disabled=!scanner||!cache||careerScanning;
+  if(!scanner||!cache){
+    button.disabled=true;
+    retryButton.hidden=true;
+    status.textContent=scanner?'Loading saved seasons…':'Season scanner unavailable';
+    eta.textContent='ETA —';
+    return;
+  }
   const cached=progress?.cached??scanner.countCached(allPlayers,cache),totalPlayers=allPlayers.length;
   const failed=progress?.failedCount??scanner.countFailed(allPlayers,cache);
   const percent=progress?(progress.total?Math.round(progress.completed/progress.total*100):100):Math.round(cached/totalPlayers*100);
@@ -3017,7 +3042,7 @@ function updateCareerScanPanel(progress=null){
   retryButton.disabled=careerScanning;
   retryButton.textContent=failed?`Retry failed (${failed})`:'Retry failed';
   if(progress){
-    status.textContent=`Scanning ${progress.completed}/${progress.total} · ${cached}/${totalPlayers} ready${progress.failures?` · ${progress.failures} failed`:''}`;
+    status.textContent=`Scanning ${progress.completed}/${progress.total} · ${cached}/${totalPlayers} ready${progress.failures?` · ${progress.failures} failed`:''}${progress.saved?'':' · Latest progress could not be saved'}`;
     eta.textContent=progress.etaMs>0?`ETA ${formatCareerDuration(progress.etaMs)}`:'Finishing…';
     return;
   }
@@ -3041,48 +3066,50 @@ function retryFailedCareerScan(){
 
 async function startCareerScan(mode='resume'){
   const scanner=window.AgentHubCareerScan;
-  if(!scanner||careerScanning||!careerScanWallet||!allPlayers.length)return;
-  const cache=scanner.load(careerScanWallet),retryFailed=mode==='failed',force=mode==='all';
+  const wallet=careerScanWallet,players=allPlayers,cache=careerScanCache;
+  if(!scanner||!cache||careerScanning||!wallet||!players.length)return;
+  const retryFailed=mode==='failed',force=mode==='all';
   if(retryFailed&&!scanner.countFailed(allPlayers,cache))return;
   if(!force&&!retryFailed&&!scanner.countRemaining(allPlayers,cache))return;
   careerScanning=true;careerScanStop=false;
   const scanButton=document.getElementById('careerScanButton'),updateAllButton=document.getElementById('careerScanUpdateAllButton'),retryButton=document.getElementById('careerScanRetryButton'),stopButton=document.getElementById('careerScanStopButton');
   scanButton.disabled=true;updateAllButton.disabled=true;retryButton.disabled=true;stopButton.hidden=false;stopButton.disabled=false;
+  let message,paused=false;
   try{
     const result=await scanner.scan({
-      wallet:careerScanWallet,
-      players:allPlayers,
+      wallet,
+      players,
+      cache,
+      database:careerScanStorage,
       apiBase:API_BASE,
       force,
       retryFailed,
-      shouldStop:()=>careerScanStop,
+      shouldStop:()=>careerScanStop||wallet!==careerScanWallet||players!==allPlayers,
       onProgress:progress=>{
-        if(progress.playerId&&progress.initialAge!==null){const player=allPlayers.find(item=>String(item.id)===progress.playerId);if(player)player.careerInitialAge=progress.initialAge;}
+        if(wallet!==careerScanWallet||players!==allPlayers)return;
         updateCareerScanPanel(progress);
-        if(progress.completed%5===0||progress.completed===progress.total){if(activeSquadId)renderSquadPlayerList();if(document.getElementById('addPlayerModal').classList.contains('open'))applyFilters();}
+        if(progress.completed%5===0||progress.completed===progress.total){applyCareerCache(cache);renderCareerScanResults();}
       }
     });
-    applyCareerCache(careerScanWallet,result.cache);
-    if(activeSquadId)renderSquadPlayerList();
-    if(document.getElementById('addPlayerModal').classList.contains('open'))applyFilters();
-    autoSave();
-    const ready=scanner.countCached(allPlayers,result.cache),status=document.getElementById('careerScanStatus');
-    if(result.rateLimited)status.textContent='API rate limit reached. Resume the scan or retry the failed request in one minute.';
-    else if(result.cancelled)status.textContent='Scan paused. Progress has been saved.';
-    else status.textContent=`Scan complete · ${ready}/${allPlayers.length} players ready${result.failures?` · ${result.failures} failed`:''}`;
-    const remaining=scanner.countRemaining(allPlayers,result.cache);
-    document.getElementById('careerScanEta').textContent=result.cancelled||result.rateLimited?'ETA paused':remaining?`ETA ${formatCareerDuration(remaining*scanner.REQUEST_INTERVAL_MS)}`:scanner.countFailed(allPlayers,result.cache)?'':'Up to date';
+    if(wallet!==careerScanWallet||players!==allPlayers)return;
+    applyCareerCache(cache);
+    renderCareerScanResults();
+    const ready=scanner.countCached(players,cache);
+    paused=result.cancelled||result.rateLimited;
+    if(result.rateLimited)message='API rate limit reached. Resume the scan or retry the failed request in one minute.';
+    else if(result.cancelled)message=result.saved?'Scan paused. Progress saved.':'Scan paused.';
+    else message=`Scan complete · ${ready}/${players.length} players ready${result.failures?` · ${result.failures} failed`:''}`;
+    if(!result.saved)message+=' Latest progress could not be saved. Use Export Save to keep a copy before closing.';
   }catch(error){
-    document.getElementById('careerScanStatus').textContent=error.message||'Season scan failed.';
-    document.getElementById('careerScanEta').textContent='ETA —';
+    message=error.message||'Season scan failed.';
   }finally{
     careerScanning=false;careerScanStop=false;
-    stopButton.hidden=true;stopButton.disabled=false;updateAllButton.disabled=false;
-    const latest=scanner.load(careerScanWallet),ready=scanner.countCached(allPlayers,latest);
-    const failed=scanner.countFailed(allPlayers,latest);
-    scanButton.textContent=ready||latest.refreshPending.length?'Resume scan':'Scan seasons';
-    scanButton.disabled=!scanner.countRemaining(allPlayers,latest);
-    retryButton.hidden=!failed;retryButton.disabled=false;retryButton.textContent=failed?`Retry failed (${failed})`:'Retry failed';
+    stopButton.hidden=true;stopButton.disabled=false;
+    updateCareerScanPanel();
+    if(wallet===careerScanWallet&&players===allPlayers&&message){
+      document.getElementById('careerScanStatus').textContent=message;
+      if(paused)document.getElementById('careerScanEta').textContent='ETA paused';
+    }
   }
 }
 
@@ -4003,11 +4030,10 @@ async function loadPlayers() {
     squadStorageKey = resolveSquadStorageKey(wallet);
     localStorage.setItem('mfl_last_wallet', wallet);
     careerScanWallet=wallet.toLowerCase();
-    applyCareerCache(careerScanWallet);
     loadEnergyProjectionCounts(careerScanWallet);
     // Restore squads saved for this wallet
     let saved = localStorage.getItem(squadStorageKey);
-    if(!saved){try{saved=await loadSquadStateFromDatabase(squadStorageKey);squadIndexedDBActive=Boolean(saved);}catch(storageError){console.warn('Saved squad could not be read from browser database',storageError);}}
+    if(!saved){try{saved=await loadOrganiserSave(squadStorageKey);squadIndexedDBActive=Boolean(saved);}catch(storageError){console.warn('Saved squad could not be read from browser database',storageError);}}
     squads = []; activeSquadId = null; collapsedDivisions = new Set(); clubsInitialized = false;
     if (saved) {
       try {
@@ -4133,7 +4159,7 @@ document.getElementById('loadSaveInput').addEventListener('change', e => {
 function launchApp() {
   document.getElementById('uploadScreen').style.display = 'none';
   document.getElementById('appScreen').style.display = 'block';
-  if(!viewerMode){careerScanWallet=(localStorage.getItem('mfl_last_wallet')||careerScanWallet||'').toLowerCase();applyCareerCache(careerScanWallet);loadEnergyProjectionCounts(careerScanWallet);updateCareerScanPanel();updateEnergyPoolScanPanel();}
+  if(!viewerMode){careerScanWallet=careerScanWallet||(localStorage.getItem('mfl_last_wallet')||'').toLowerCase();restoreCareerScan();loadEnergyProjectionCounts(careerScanWallet);updateEnergyPoolScanPanel();}
   else{document.getElementById('careerScanPanel').hidden=true;document.getElementById('energyPoolScanPanel').hidden=true;}
   const fn = Object.keys(FORMATIONS);
   ['startersFormation','backupsFormation'].forEach(id => {
@@ -4951,24 +4977,24 @@ function openSquadDatabase(){
   });
 }
 
-async function loadSquadStateFromDatabase(key){
+async function loadOrganiserSave(key){
   const database=await openSquadDatabase();
   try{return await new Promise((resolve,reject)=>{
     const transaction=database.transaction('squads','readonly'),request=transaction.objectStore('squads').get(key);
     request.onsuccess=()=>resolve(typeof request.result==='string'?request.result:null);
-    request.onerror=()=>reject(request.error||new Error('Could not read the saved squad.'));
-    transaction.onabort=()=>reject(transaction.error||new Error('Could not read the saved squad.'));
+    request.onerror=()=>reject(request.error||new Error('Could not read the saved organiser data.'));
+    transaction.onabort=()=>reject(transaction.error||new Error('Could not read the saved organiser data.'));
   });}finally{database.close();}
 }
 
-async function saveSquadStateToDatabase(key,value){
+async function saveOrganiserSave(key,value){
   const database=await openSquadDatabase();
   try{return await new Promise((resolve,reject)=>{
     const transaction=database.transaction('squads','readwrite');
     transaction.objectStore('squads').put(value,key);
     transaction.oncomplete=()=>resolve();
-    transaction.onerror=()=>reject(transaction.error||new Error('Could not save the squad.'));
-    transaction.onabort=()=>reject(transaction.error||new Error('Could not save the squad.'));
+    transaction.onerror=()=>reject(transaction.error||new Error('Could not save the organiser data.'));
+    transaction.onabort=()=>reject(transaction.error||new Error('Could not save the organiser data.'));
   });}finally{database.close();}
 }
 
@@ -5011,7 +5037,7 @@ function autoSave(){
       const serialized=JSON.stringify(state);
       squadIndexedDBActive=true;
       setSquadSaveStatus('Browser storage is full. Saving squad…');
-      squadPersistenceQueue=squadPersistenceQueue.then(()=>saveSquadStateToDatabase(key,serialized)).then(()=>{
+      squadPersistenceQueue=squadPersistenceQueue.then(()=>saveOrganiserSave(key,serialized)).then(()=>{
         try{localStorage.removeItem(key);}catch(removeError){}
         setSquadSaveStatus('Squad changes saved in browser database storage.');
       }).catch(databaseError=>{
